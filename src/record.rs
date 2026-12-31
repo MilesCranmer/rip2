@@ -227,6 +227,17 @@ impl<const FILE_LOCK: bool> Record<FILE_LOCK> {
             }))
     }
 
+    /// Returns all entries currently listed in the record file.
+    pub fn entries(&self) -> io::Result<Vec<RecordItem>> {
+        let record_file = self.open()?;
+        let reader = self.skip_header(BufReader::new(record_file))?;
+        reader
+            .lines()
+            .map_while(Result::ok)
+            .map(|line| RecordItem::new(&line))
+            .collect()
+    }
+
     /// Returns an iterator over all graves in the record that are under gravepath
     pub fn seance<'a>(
         &'a self,

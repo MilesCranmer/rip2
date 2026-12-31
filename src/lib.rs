@@ -66,18 +66,24 @@ pub fn run(cli: &Args, mode: impl util::TestingMode, stream: &mut impl Write) ->
         if cli.force || util::prompt_yes("Really unlink the entire graveyard?", &mode, stream)? {
             fs::remove_dir_all(graveyard)?;
         }
-    } else if let Some(ref mut graves_to_exhume) = cli.unbury.clone() {
-        // Vector to hold the grave path of items we want to unbury.
-        // This will be used to determine which items to remove from the
-        // record following the unbury.
-        // Initialize it with the targets passed to -r
+    } else if let Some(ref explicit_targets) = cli.unbury {
+        // Resolve any explicit targets passed to -u before restoring anything
+        // so that missing or ambiguous targets fail without partial restores.
+        let mut graves_to_exhume = if explicit_targets.is_empty() {
+            Vec::new()
+        } else {
+            resolve_unbury_targets(explicit_targets, graveyard, &record, cwd)?
+        };
 
         // If -s is also passed, push all files found by seance onto
         // the graves_to_exhume.
         if cli.seance && record.open().is_ok() {
             let gravepath = util::join_absolute(graveyard, dunce::canonicalize(cwd)?);
             for grave in record.seance(&gravepath)? {
-                graves_to_exhume.push(grave?.dest);
+                let dest = grave?.dest;
+                if !graves_to_exhume.contains(&dest) {
+                    graves_to_exhume.push(dest);
+                }
             }
         }
 
@@ -99,7 +105,7 @@ pub fn run(cli: &Args, mode: impl util::TestingMode, stream: &mut impl Write) ->
         let allow_rename = util::allow_rename();
 
         // Go through the graveyard and exhume all the graves
-        for line in record.lines_of_graves(graves_to_exhume)? {
+        for line in record.lines_of_graves(&graves_to_exhume)? {
             let line = line?;
             let entry = RecordItem::new(&line)?;
             let orig: PathBuf = if util::symlink_exists(&entry.orig) {
@@ -135,7 +141,7 @@ pub fn run(cli: &Args, mode: impl util::TestingMode, stream: &mut impl Write) ->
                 orig.display()
             )?;
         }
-        record.log_exhumed_graves(graves_to_exhume)?;
+        record.log_exhumed_graves(&graves_to_exhume)?;
     } else if cli.seance {
         let gravepath = util::join_absolute(graveyard, dunce::canonicalize(cwd)?);
         writeln!(stream, "{: <19}\tpath", "deletion_time")?;
@@ -164,6 +170,114 @@ pub fn run(cli: &Args, mode: impl util::TestingMode, stream: &mut impl Write) ->
     }
 
     Ok(())
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn format_entry_list(entries: &[&RecordItem]) -> String {
+    entries
+        .iter()
+        .map(|item| {
+            let display_time = item
+                .format_time_for_display()
+                .unwrap_or_else(|_| item.time.clone());
+            format!("  {}\t{}", display_time, item.dest.display())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Resolve targets passed to `-u` / `--unbury` into unique graveyard paths.
+///
+/// If a target is already inside the graveyard, match it directly.
+/// Otherwise, match it as an original path relative to `cwd` (or absolute).
+/// Returns an error if any target is missing or matches multiple versions.
+fn resolve_unbury_targets<const FILE_LOCK: bool>(
+    targets: &[PathBuf],
+    graveyard: &Path,
+    record: &Record<FILE_LOCK>,
+    cwd: &Path,
+) -> Result<Vec<PathBuf>, Error> {
+    let entries = record.entries()?;
+    let canonical_cwd = dunce::canonicalize(cwd)?;
+    let canonical_graveyard = dunce::canonicalize(graveyard).ok();
+    let gravepath = util::join_absolute(graveyard, &canonical_cwd);
+
+    let mut resolved = Vec::with_capacity(targets.len());
+
+    for target in targets {
+        let is_in_graveyard = target.starts_with(graveyard)
+            || canonical_graveyard
+                .as_deref()
+                .is_some_and(|cg| target.starts_with(cg));
+
+        let matches: Vec<&RecordItem> = if is_in_graveyard {
+            let canonical_target = dunce::canonicalize(target).ok();
+            entries
+                .iter()
+                .filter(|item| {
+                    item.dest == *target
+                        || canonical_target.as_ref().is_some_and(|ct| {
+                            dunce::canonicalize(&item.dest).ok().as_ref() == Some(ct)
+                        })
+                })
+                .collect()
+        } else {
+            let normalized_canonical = normalize_path(&canonical_cwd.join(target));
+            let normalized_raw = normalize_path(&cwd.join(target));
+            entries
+                .iter()
+                .filter(|item| {
+                    (item.orig == normalized_canonical || item.orig == normalized_raw)
+                        && util::symlink_exists(&item.dest)
+                })
+                .collect()
+        };
+
+        match matches.as_slice() {
+            [] => {
+                let mut msg = format!("Could not find '{}' in the graveyard", target.display());
+                let available: Vec<&RecordItem> = entries
+                    .iter()
+                    .filter(|item| item.dest.starts_with(&gravepath))
+                    .collect();
+                if !available.is_empty() {
+                    msg.push_str(
+                        ".\nAvailable files in the graveyard for the current directory:\n",
+                    );
+                    msg.push_str(&format_entry_list(&available));
+                }
+                return Err(Error::new(ErrorKind::NotFound, msg));
+            }
+            [single] => {
+                if !resolved.contains(&single.dest) {
+                    resolved.push(single.dest.clone());
+                }
+            }
+            multiple => {
+                let msg = format!(
+                    "Multiple versions of '{}' found in the graveyard:\n{}\nPlease specify the explicit graveyard path to unbury.",
+                    target.display(),
+                    format_entry_list(multiple)
+                );
+                return Err(Error::new(ErrorKind::InvalidInput, msg));
+            }
+        }
+    }
+
+    Ok(resolved)
 }
 
 #[allow(clippy::too_many_arguments)]

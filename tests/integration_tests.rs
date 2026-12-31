@@ -2147,3 +2147,291 @@ fn test_unbury_malformed_record_errors() {
         "rip -u on a corrupt record should exit nonzero"
     );
 }
+
+struct CurrentDirGuard(PathBuf);
+
+impl CurrentDirGuard {
+    fn set(path: &std::path::Path) -> Self {
+        let prev = env::current_dir().unwrap();
+        env::set_current_dir(path).unwrap();
+        Self(prev)
+    }
+}
+
+impl Drop for CurrentDirGuard {
+    fn drop(&mut self) {
+        let _ = env::set_current_dir(&self.0);
+    }
+}
+
+#[test]
+fn test_issue_69_unbury_by_relative_name() {
+    let _env_lock = aquire_lock();
+    let test_env = TestEnv::new();
+
+    let file1 = TestData::new(&test_env, Some(&PathBuf::from("myFile1")));
+    let file2 = TestData::new(&test_env, Some(&PathBuf::from("myFile2")));
+
+    let _cwd = CurrentDirGuard::set(&test_env.src);
+
+    // Bury both files
+    let mut log = Vec::new();
+    rip2::run(
+        &Args {
+            targets: vec![PathBuf::from("myFile1"), PathBuf::from("myFile2")],
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut log,
+    )
+    .unwrap();
+    assert!(!file1.path.exists());
+    assert!(!file2.path.exists());
+
+    // Unbury myFile1 by relative name
+    let mut log = Vec::new();
+    rip2::run(
+        &Args {
+            unbury: Some(vec![PathBuf::from("myFile1")]),
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut log,
+    )
+    .unwrap();
+    let log_s = String::from_utf8(log).unwrap();
+
+    assert!(file1.path.exists(), "myFile1 should have been restored");
+    assert!(!file2.path.exists(), "myFile2 should stay in graveyard");
+    assert!(log_s.contains("myFile1"));
+    assert!(!log_s.contains("myFile2"));
+    assert_eq!(fs::read_to_string(&file1.path).unwrap(), file1.data);
+
+    // Unbury with no args should still restore the last remaining file (myFile2)
+    let mut log = Vec::new();
+    rip2::run(
+        &Args {
+            unbury: Some(Vec::new()),
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut log,
+    )
+    .unwrap();
+    assert!(
+        file2.path.exists(),
+        "rip -u with no args should restore myFile2"
+    );
+    assert_eq!(fs::read_to_string(&file2.path).unwrap(), file2.data);
+}
+
+#[test]
+fn test_issue_69_unbury_nonexistent_errors() {
+    let _env_lock = aquire_lock();
+    let test_env = TestEnv::new();
+
+    let file1 = TestData::new(&test_env, Some(&PathBuf::from("myFile1")));
+
+    let _cwd = CurrentDirGuard::set(&test_env.src);
+
+    rip2::run(
+        &Args {
+            targets: vec![PathBuf::from("myFile1")],
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .unwrap();
+
+    // Nonexistent relative filename
+    let err = rip2::run(
+        &Args {
+            unbury: Some(vec![PathBuf::from("does_not_exist")]),
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .expect_err("Expected NotFound error for nonexistent unbury target");
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    let msg = err.to_string();
+    assert!(msg.contains("does_not_exist"), "Unexpected error: {msg}");
+    assert!(
+        msg.contains("myFile1"),
+        "Error should suggest available files from seance: {msg}"
+    );
+    assert!(!file1.path.exists(), "myFile1 must not have been restored");
+
+    // Nonexistent explicit graveyard path
+    let missing_grave = util::join_absolute(
+        &test_env.graveyard,
+        dunce::canonicalize(&test_env.src)
+            .unwrap()
+            .join("missing_in_grave"),
+    );
+    let err = rip2::run(
+        &Args {
+            unbury: Some(vec![missing_grave]),
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .expect_err("Expected NotFound error for nonexistent graveyard path");
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert!(!file1.path.exists(), "myFile1 must not have been restored");
+}
+
+#[test]
+fn test_issue_69_unbury_ambiguous_versions() {
+    let _env_lock = aquire_lock();
+    let test_env = TestEnv::new();
+
+    let _cwd = CurrentDirGuard::set(&test_env.src);
+
+    // Create and bury `tmp` twice
+    fs::write(test_env.src.join("tmp"), "first").unwrap();
+    rip2::run(
+        &Args {
+            targets: vec![PathBuf::from("tmp")],
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .unwrap();
+
+    fs::write(test_env.src.join("tmp"), "second").unwrap();
+    rip2::run(
+        &Args {
+            targets: vec![PathBuf::from("tmp")],
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .unwrap();
+
+    // Ambiguous `rip -u tmp` must error and restore neither
+    let err = rip2::run(
+        &Args {
+            unbury: Some(vec![PathBuf::from("tmp")]),
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .expect_err("Expected error for ambiguous unbury target");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    let msg = err.to_string();
+    assert!(msg.contains("tmp~1"), "Should list tmp~1: {msg}");
+    assert!(
+        msg.to_lowercase().contains("explicit"),
+        "Should advise explicit graveyard path: {msg}"
+    );
+    assert!(!test_env.src.join("tmp").exists());
+    assert!(!test_env.src.join("tmp~1").exists());
+
+    // Explicit graveyard path works as before
+    let explicit_grave = util::join_absolute(
+        &test_env.graveyard,
+        dunce::canonicalize(&test_env.src).unwrap().join("tmp~1"),
+    );
+    rip2::run(
+        &Args {
+            unbury: Some(vec![explicit_grave]),
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(test_env.src.join("tmp").exists());
+    assert_eq!(
+        fs::read_to_string(test_env.src.join("tmp")).unwrap(),
+        "second"
+    );
+}
+
+#[test]
+fn test_issue_69_unbury_multiple_targets_atomic() {
+    let _env_lock = aquire_lock();
+    let test_env = TestEnv::new();
+
+    let file1 = TestData::new(&test_env, Some(&PathBuf::from("myFile1")));
+    let _cwd = CurrentDirGuard::set(&test_env.src);
+
+    rip2::run(
+        &Args {
+            targets: vec![PathBuf::from("myFile1")],
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .unwrap();
+
+    let err = rip2::run(
+        &Args {
+            unbury: Some(vec![PathBuf::from("myFile1"), PathBuf::from("missing")]),
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .expect_err("Expected error when one target is missing");
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert!(
+        !file1.path.exists(),
+        "Should not partially restore myFile1 when another target is missing"
+    );
+}
+
+#[test]
+fn test_issue_69_unbury_relative_subdir_and_dot_prefix() {
+    let _env_lock = aquire_lock();
+    let test_env = TestEnv::new();
+
+    fs::create_dir_all(test_env.src.join("sub")).unwrap();
+    let nested = TestData::new(&test_env, Some(&PathBuf::from("sub").join("nested.txt")));
+
+    let _cwd = CurrentDirGuard::set(&test_env.src);
+
+    rip2::run(
+        &Args {
+            targets: vec![PathBuf::from("sub/nested.txt")],
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(!nested.path.exists());
+
+    rip2::run(
+        &Args {
+            unbury: Some(vec![PathBuf::from("./sub/nested.txt")]),
+            graveyard: Some(test_env.graveyard.clone()),
+            ..Args::default()
+        },
+        TestMode,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(nested.path.exists());
+    assert_eq!(fs::read_to_string(&nested.path).unwrap(), nested.data);
+}
